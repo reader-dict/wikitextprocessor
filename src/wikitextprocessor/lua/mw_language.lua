@@ -181,7 +181,7 @@ end
 
 function Language:convertPlural(n, forms)
    -- XXX ... form
-   print("XXX Language.convertPlural not yet implemented")
+   -- print("XXX Language.convertPlural not yet implemented")
    assert(false)
 end
 
@@ -191,7 +191,7 @@ function Language:plural(n, forms)
 end
 
 function Language:convertGrammar(word, case)
-   print("XXX Language.convertGrammar not yet implemented")
+   -- print("XXX Language.convertGrammar not yet implemented")
    assert(false)
 end
 
@@ -219,7 +219,7 @@ function Language:getArrow(direction)
    if direction == "right" then return "\u{2192}" end
    if direction == "up" then return "\u{2191}" end
    if direction == "down" then return "\u{2193}" end
-   print("Language.getArrow unrecognized direction", direction)
+   -- print("Language.getArrow unrecognized direction", direction)
    return "\u{2192}"
 end
 
@@ -313,7 +313,7 @@ function mw_language.getContentLanguage()
 end
 
 function mw_language.getFallbacksFor(code)
-   print("mw.language.getFallbacksFor called")
+   -- print("mw.language.getFallbacksFor called")
    return fallbacks[code] or {}
 end
 
@@ -323,7 +323,7 @@ function mw_language.isKnownLanguageTag(code)
 end
 
 function mw_language.isSupportedLanguage(code)
-   print("mw.language.isSupportedLanguage called")
+   -- print("mw.language.isSupportedLanguage called")
    -- XXX
    return code == "en"
 end
