@@ -162,6 +162,10 @@ class BegLineDisableManager:
             self.ctx.begline_enabled = True
 
 
+# Cookies are kept between pages up to that many (see `Wtp.start_page()`),
+# leaving the rest of the MAX_MAGICS cookies to each page
+COOKIES_RESET_THRESHOLD = MAX_MAGICS // 4
+
 LINKS = (
     # `[[something<abcd>]]`
     # XXX this regex seems to be too complex,
@@ -258,6 +262,7 @@ class Wtp:
         "lua_clear_loaddata_cache",  # Lua function to clear mw.loadData() cache
         "lua_path",  # Path to Lua modules
         "rev_ht",  # Mapping from text to magic cookie
+        "encoded_template_bodies",  # Template body -> encoded body
         "expand_stack",  # Saved stack before calling Lua function
         "title",  # current page title
         "warnings",  # List of warning messages (cleared for each new page)
@@ -331,6 +336,9 @@ class Wtp:
         self.lua_reset_env: Optional[Callable[[], "_LuaTable"]] = None
         self.lua_clear_loaddata_cache: Optional[Callable[[], None]] = None
         self.rev_ht: dict[CookieData, str] = {}
+        # Template body → its preprocessed & encoded form, valid as long as
+        # the cookies above are kept (see `start_page()`)
+        self.encoded_template_bodies: dict[str, str] = {}
         self.expand_stack: list[str] = []  # XXX: this has a confusing name
         self.parser_stack: list["WikiNode"] = []
         self.lang_code = lang_code  # dump file language code
@@ -744,6 +752,24 @@ class Wtp:
         self.rev_ht[v] = ch
         return ch
 
+    def _encode_template_body(self, body: str) -> str:
+        """Preprocesses and encodes the body of a template.
+
+        Each template is typically used many times, and encoding is costly
+        (it is proportional to the size of the body, not to the expanded
+        part): the result is cached for as long as the cookies are kept."""
+        if (encoded := self.encoded_template_bodies.get(body)) is not None:
+            return encoded
+        text = body
+        # Determine if the template starts with a list item
+        if text.startswith(("#", "*", ";", ":")):
+            text = "\n" + text
+        encoded = self._encode(self.preprocess_text(text))
+        # Do not keep a body encoded while running out of cookies
+        if len(self.cookies) < MAX_MAGICS:
+            self.encoded_template_bodies[body] = encoded
+        return encoded
+
     def _encode(self, text: str) -> str:
         """Encode all templates, template arguments, and parser function calls
         in the text, from innermost to outermost."""
@@ -1143,8 +1169,14 @@ class Wtp:
         self.wiki_notices = []
         self.section = None
         self.subsection = None
-        self.cookies = []
-        self.rev_ht = {}
+        # Cookies are kept between pages, so that template bodies encoded for a
+        # previous page can be reused: encoding the same text again with the
+        # same cookies gives the same result, as `_save_value()` reuses them.
+        # They are cleared once too many, to leave room for the next pages.
+        if len(self.cookies) > COOKIES_RESET_THRESHOLD:
+            self.cookies = []
+            self.rev_ht = {}
+            self.encoded_template_bodies.clear()
         self.expand_stack = [title]
         if self.lua_clear_loaddata_cache is not None:
             self.lua_clear_loaddata_cache()
@@ -1615,15 +1647,9 @@ class Wtp:
                             template_page is not None
                             and template_page.body is not None
                         ):
-                            body = template_page.body
-                            # XXX optimize by pre-encoding bodies during
-                            # preprocessing
-                            # (Each template is typically used many times)
-                            # Determine if the template starts with a list item
-                            if body.startswith(("#", "*", ";", ":")):
-                                body = "\n" + body
-                            body = self.preprocess_text(body)
-                            encoded_body = self._encode(body)
+                            encoded_body = self._encode_template_body(
+                                template_page.body
+                            )
                             # Expand template arguments recursively.
                             # The arguments are already expanded.
                             encoded_body = expand_args(encoded_body, ht)
