@@ -285,8 +285,9 @@ def call_set_functions(
                     mw_wikibase_getEntityIdForTitle, ctx
                 ),
                 "mw_current_title_python": partial(get_current_title, ctx),
-                "current_frame_python": partial(
-                    top_lua_stack, ctx.lua_frame_stack
+                "current_frame_python": partial(get_current_frame, ctx),
+                "page_dependency_count_python": partial(
+                    get_page_dependency_count, ctx
                 ),
                 "mw_site_interwikiMap_py": partial(mw_site_interwikiMap, ctx),
                 "mw_language_format_date_python": partial(
@@ -808,7 +809,21 @@ def append_lua_stack(env_stack: deque, env: "_LuaTable") -> None:
 
 
 def get_current_title(wtp: "Wtp") -> str:
+    # Lua code that reads the title depends on the current page
+    wtp.lua_page_dependency_count += 1
     return wtp.title or "ERROR_TITLE"
+
+
+def get_current_frame(wtp: "Wtp") -> Optional["_LuaTable"]:
+    # The frame (arguments, parent frame…) depends on the current page
+    wtp.lua_page_dependency_count += 1
+    return top_lua_stack(wtp.lua_frame_stack)
+
+
+def get_page_dependency_count(wtp: "Wtp") -> int:
+    """Used by mw.loadData() to know if a module depends on the current page:
+    only those are loaded again for each page."""
+    return wtp.lua_page_dependency_count
 
 
 def add_empty_sandbox_lua_module(wtp: "Wtp") -> None:

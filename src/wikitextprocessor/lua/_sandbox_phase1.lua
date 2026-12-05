@@ -9,7 +9,11 @@ local _python_loader = nil
 local env = {}
 
 local loader_cache = {}
+-- Values loaded by mw.loadData() and mw.loadJsonData().  Those of modules
+-- that used the current page (its title or frame) are cleared for each new
+-- page; the others are kept, as they are the same on every page.
 local loaddata_cache = {}
+local loaddata_static_cache = {}
 local _orig_package = package
 
 -- https://github.com/wikimedia/mediawiki-extensions-Scribunto/blob/d35ca1f8d5fd23f1a9915e497cc00cac238f28c4/includes/Engines/LuaCommon/lualib/mwInit.lua#L38-L71
@@ -134,27 +138,41 @@ local function new_loadData(modname)
     -- If the module is in value cache (loaded by mw.loadData), just use its
     -- value as-is
     -- print("new_loadData", modname)
+    if loaddata_static_cache[modname] ~= nil then
+        return loaddata_static_cache[modname]
+    end
+    local page_dependency_count = env["page_dependency_count_python"]
     if loaddata_cache[modname] ~= nil then
+        -- The value depends on the current page, so does the caller: count
+        -- it as a read of the title, for the mw.loadData() calls in progress
+        env["mw_current_title_python"]()
         return loaddata_cache[modname]
     end
     -- Load the module and create initialization function
     local fn, msg = new_loader(modname, mw_clone(env))
     assert(fn, msg)
+    local count = page_dependency_count()
     local ret = fn()
 
     -- If caching data (for mw.loadData), save the value.  This is kept
-    -- across Lua environment resets.
-    loaddata_cache[modname] = ret
+    -- across Lua environment resets, and across pages if the module did not
+    -- use the current page.
+    if page_dependency_count() == count then
+        loaddata_static_cache[modname] = ret
+    else
+        loaddata_cache[modname] = ret
+    end
     return ret
 end
 
 local function new_loadJsonData(page)
-    if loaddata_cache[page] ~= nil then
-        return loaddata_cache[page]
+    -- The content of a page is the same on every page
+    if loaddata_static_cache[page] ~= nil then
+        return loaddata_static_cache[page]
     end
     local json_str = _python_loader(page)
     local json_data = mw_jsondecode_python(json_str, 0)
-    loaddata_cache[page] = json_data
+    loaddata_static_cache[page] = json_data
     return json_data
 end
 
