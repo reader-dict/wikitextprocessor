@@ -306,6 +306,7 @@ local retained_modules = {
 }
 
 retained_modules["ustring:ustring"] = true
+retained_modules["mw_ustring"] = true
 retained_modules["ustring/lower"] = true
 retained_modules["ustring/upper"] = true
 retained_modules["ustring/charsets"] = true
