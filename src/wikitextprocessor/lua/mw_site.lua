@@ -113,11 +113,37 @@ function mw_site.matchNamespaceName(v, name)
    return false
 end
 
+-- Upper-case namespace names, canonical names and aliases -> namespace
+local namespaces_by_name
+
+local function get_namespaces_by_name()
+   namespaces_by_name = {}
+   local function add(name, v)
+      name = mw.ustring.upper(name)
+      -- The first match wins, as in the loop of findNamespace()
+      if namespaces_by_name[name] == nil then
+         namespaces_by_name[name] = v
+      end
+   end
+   for k, v in pairs(mw.site.namespaces) do
+      add(v.name, v)
+      add(v.canonicalName, v)
+      for i, alias in ipairs(v.aliases) do
+         add(alias, v)
+      end
+   end
+   return namespaces_by_name
+end
+
 function mw_site.findNamespace(name)
    -- Internal function to find the namespace object corresponding to a name
    if type(name) == "string" then
       -- strip surrounding whitespaces
       name = name:gsub("^%s(.-)%s*$", "%1")
+      -- Same result as the loop below with matchNamespaceName(), which
+      -- compares upper-case names
+      return (namespaces_by_name or get_namespaces_by_name())[
+         mw.ustring.upper(name)]
    end
    for k, v in pairs(mw.site.namespaces) do
       if mw.site.matchNamespaceName(v, name) then
