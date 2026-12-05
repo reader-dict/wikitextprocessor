@@ -260,6 +260,8 @@ class Wtp:
         "lua_invoke",  # Lua function used to invoke a Lua module
         "lua_reset_env",  # Lua function to reset Lua environment
         "lua_clear_loaddata_cache",  # Lua function to clear mw.loadData() cache
+        # Number of times Lua read the current page title or frame
+        "lua_page_dependency_count",
         "lua_path",  # Path to Lua modules
         "rev_ht",  # Mapping from text to magic cookie
         "encoded_template_bodies",  # Template body -> encoded body
@@ -335,6 +337,7 @@ class Wtp:
         ] = None
         self.lua_reset_env: Optional[Callable[[], "_LuaTable"]] = None
         self.lua_clear_loaddata_cache: Optional[Callable[[], None]] = None
+        self.lua_page_dependency_count = 0
         self.rev_ht: dict[CookieData, str] = {}
         # Template body → its preprocessed & encoded form, valid as long as
         # the cookies above are kept (see `start_page()`)
