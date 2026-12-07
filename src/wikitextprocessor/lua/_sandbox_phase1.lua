@@ -134,6 +134,39 @@ end
 
 -- Implements mw.loadData function, which always returns the same data without
 -- re-executing the initialization function.
+-- Defined below
+local retained_modules
+
+-- Runs the initialization function of a module loaded by mw.loadData().  As
+-- in Scribunto, it runs apart from the calling module: the modules it
+-- requires are not shared with the caller, as they may memoize values while
+-- the data is built (like the current page parsed by Module:headword/data on
+-- Wiktionary).  Only the modules retained across calls are shared.
+local function run_data_module(fn)
+    local saved = {}
+    for k, v in pairs(_orig_package.loaded) do
+        if retained_modules[k] ~= true then
+            saved[k] = v
+        end
+    end
+    for k, _ in pairs(saved) do
+        _orig_package.loaded[k] = nil
+    end
+    local ok, ret = pcall(fn)
+    for k, _ in pairs(_orig_package.loaded) do
+        if retained_modules[k] ~= true then
+            _orig_package.loaded[k] = nil
+        end
+    end
+    for k, v in pairs(saved) do
+        _orig_package.loaded[k] = v
+    end
+    if not ok then
+        error(ret, 0)
+    end
+    return ret
+end
+
 local function new_loadData(modname)
     -- If the module is in value cache (loaded by mw.loadData), just use its
     -- value as-is
@@ -152,7 +185,7 @@ local function new_loadData(modname)
     local fn, msg = new_loader(modname, mw_clone(env))
     assert(fn, msg)
     local count = page_dependency_count()
-    local ret = fn()
+    local ret = run_data_module(fn)
 
     -- If caching data (for mw.loadData), save the value.  This is kept
     -- across Lua environment resets, and across pages if the module did not
@@ -299,7 +332,7 @@ local _orig_xpcall = xpcall
 local new_package = { loaders = { nil, new_loader },
                       loaded = {} }
 
-local retained_modules = {
+retained_modules = {
     coroutine = true,
     math = true,
     io = true,
