@@ -264,7 +264,7 @@ class Wtp:
         "lua",  # Lua runtime or None if not yet initialized
         "lua_invoke",  # Lua function used to invoke a Lua module
         "lua_reset_env",  # Lua function to reset Lua environment
-        "lua_clear_loaddata_cache",  # Lua function to clear mw.loadData() cache
+        "lua_clear_loaddata_cache",  # Lua function to clear the per-page caches
         # Number of times Lua read the current page title or frame
         "lua_page_dependency_count",
         "lua_path",  # Path to Lua modules
