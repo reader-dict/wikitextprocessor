@@ -166,6 +166,11 @@ class BegLineDisableManager:
 # leaving the rest of the MAX_MAGICS cookies to each page
 COOKIES_RESET_THRESHOLD = MAX_MAGICS // 4
 
+# Parser functions that expand only some of their arguments: in a template
+# body, the template arguments are substituted in their other arguments only
+# when they are expanded, like MediaWiki does
+LAZY_PARSER_FUNCTIONS = {"#if", "#ifeq", "#iferror", "#ifexpr", "#switch"}
+
 LINKS = (
     # `[[something<abcd>]]`
     # XXX this regex seems to be too complex,
@@ -1319,16 +1324,28 @@ class Wtp:
             return ret
 
         def expand_recurse(
-            coded: str, parent: Optional[ParentData], expand_all: bool
+            coded: str,
+            parent: Optional[ParentData],
+            expand_all: bool,
+            argmap: Optional[TemplateArgs] = None,
         ) -> str:
             """This function does most of the work for expanding encoded
-            templates, arguments, and parser functions."""
+            templates, arguments, and parser functions.  ``argmap``: the
+            arguments of the template whose body is expanded, not yet
+            substituted in the template and parser function calls of
+            ``coded``."""
             assert isinstance(coded, str)
             assert parent is None or isinstance(parent, tuple)
             # print("parent = {!r}".format(parent))
             # print("expand_recurse coded={!r}".format(coded))
 
-            def expand_args(coded: str, argmap: TemplateArgs) -> str:
+            def expand_args(
+                coded: str, argmap: TemplateArgs, shallow: bool = False
+            ) -> str:
+                """Substitutes the template arguments in ``coded``.  If
+                ``shallow``, not in the template, parser function and link
+                calls of ``coded``: expand_recurse() does it when expanding
+                them, with ``argmap``."""
                 assert isinstance(coded, str)
                 assert isinstance(argmap, dict)
                 parts: list[str] = []
@@ -1346,6 +1363,9 @@ class Wtp:
                     if nowiki:
                         # If this template/link/arg has <nowiki />, then just
                         # keep it as-is (it won't be expanded)
+                        parts.append(ch)
+                        continue
+                    if shallow and kind in ("T", "L", "E"):
                         parts.append(ch)
                         continue
                     if kind == "T":
@@ -1383,7 +1403,7 @@ class Wtp:
                             continue
                         if len(args) >= 2:
                             self.expand_stack.append("ARG-DEFVAL")
-                            ret = expand_args(args[1], argmap)
+                            ret = expand_args(args[1], argmap, shallow)
                             self.expand_stack.pop()
                             parts.append(ret)
                             continue
@@ -1416,7 +1436,55 @@ class Wtp:
 
                 return "".join(parts)
 
-            def expand_parserfn(fn_name: str, args: Sequence[str]) -> str:
+            # Quoted annotations: not evaluated each time these nested
+            # functions are defined, on each call of expand_recurse()
+            def subst_call_args(
+                args: "tuple[str, ...]", argmap: TemplateArgs
+            ) -> "tuple[tuple[str, ...], Optional[TemplateArgs]]":
+                """Substitutes the template arguments in the arguments of a
+                template or parser function call.  For templates and
+                conditional parser functions, only outside the calls in
+                their arguments: expand_recurse() substitutes them when it
+                expands them, with the returned argmap, so never in the
+                branches that are not taken.  Other parser functions, like
+                #invoke, may read their arguments without expanding them."""
+                name = expand_args(args[0], argmap, True).removesuffix("\n")
+                if not MAGIC_RE_PATTERN.search(name):
+                    tname = name.strip()
+                    ofs = tname.find(":")
+                    fn_name = self._canonicalize_parserfn_name(
+                        tname[:ofs] if ofs > 0 else tname
+                    )
+                    fn_name = self.parser_function_aliases.get(fn_name, fn_name)
+                    if ofs > 0 and fn_name in LAZY_PARSER_FUNCTIONS:
+                        lazy = True
+                    elif ofs > 0:
+                        lazy = not (
+                            fn_name in PARSER_FUNCTIONS
+                            or fn_name.startswith("#")
+                            or tname.lower().startswith(
+                                ("subst:", "safesubst:")
+                            )
+                        )
+                    else:
+                        lazy = not (
+                            fn_name.startswith("#")
+                            or (fn_name in PARSER_FUNCTIONS and len(args) == 1)
+                        )
+                    if lazy:
+                        return (name,) + tuple(
+                            expand_args(x, argmap, True).removesuffix("\n")
+                            for x in args[1:]
+                        ), argmap
+                return tuple(
+                    expand_args(x, argmap).removesuffix("\n") for x in args
+                ), None
+
+            def expand_parserfn(
+                fn_name: str,
+                args: "Sequence[str]",
+                argmap: "Optional[TemplateArgs]" = None,
+            ) -> str:
                 if not expand_parserfns:
                     if not args:
                         return "{{" + fn_name + "}}"
@@ -1430,7 +1498,7 @@ class Wtp:
                 self.expand_stack.append(stack_name)
 
                 def expander(arg: str) -> str:
-                    return expand_recurse(arg, parent, True)
+                    return expand_recurse(arg, parent, True, argmap)
 
                 if fn_name == "#invoke":
                     ret = invoke_fn(args, expander, parent)
@@ -1464,6 +1532,9 @@ class Wtp:
                     if nowiki:
                         parts.append(self._unexpanded_template(args, nowiki))
                         continue
+                    call_argmap = None
+                    if argmap is not None:
+                        args, call_argmap = subst_call_args(args, argmap)
                     # Template transclusion or parser function call
                     # Limit recursion depth
                     if len(self.expand_stack) >= 100:
@@ -1481,7 +1552,9 @@ class Wtp:
 
                     # Expand template/parserfn name
                     self.expand_stack.append("TEMPLATE_NAME")
-                    tname = expand_recurse(args[0], parent, expand_all)
+                    tname = expand_recurse(
+                        args[0], parent, expand_all, call_argmap
+                    )
                     self.expand_stack.pop()
 
                     # Remove <noinvoke/>
@@ -1513,7 +1586,9 @@ class Wtp:
                         ):
                             # expand_parserfn() adds fn_name to the stack
                             ret = expand_parserfn(
-                                fn_name, (tname[ofs + 1 :].lstrip(),) + args[1:]
+                                fn_name,
+                                (tname[ofs + 1 :].lstrip(),) + args[1:],
+                                call_argmap,
                             )
                             parts.append(ret)
                             continue
@@ -1527,7 +1602,7 @@ class Wtp:
                     if (
                         fn_name in PARSER_FUNCTIONS and len(args) == 1
                     ) or fn_name.startswith("#"):
-                        ret = expand_parserfn(fn_name, args[1:])
+                        ret = expand_parserfn(fn_name, args[1:], call_argmap)
                         parts.append(ret)
                         continue
 
@@ -1537,7 +1612,8 @@ class Wtp:
                     if name in self.template_override_funcs and not nowiki:
                         # print("Name in template_overrides: {}".format(name))
                         new_args = tuple(
-                            expand_recurse(x, parent, expand_all) for x in args
+                            expand_recurse(x, parent, expand_all, call_argmap)
+                            for x in args
                         )
                         parts.append(
                             self.template_override_funcs[name](
@@ -1557,7 +1633,8 @@ class Wtp:
                         # refer to its parent frame and fail if expanded
                         # after eliminating the intermediate templates.
                         new_args = tuple(
-                            expand_recurse(x, parent, expand_all) for x in args
+                            expand_recurse(x, parent, expand_all, call_argmap)
+                            for x in args
                         )
                         parts.append(
                             self._unexpanded_template(new_args, nowiki)
@@ -1595,7 +1672,7 @@ class Wtp:
                                 k = int(k)
                             else:
                                 self.expand_stack.append("ARGNAME")
-                                k = expand_recurse(k, parent, True)
+                                k = expand_recurse(k, parent, True, call_argmap)
                                 k = re.sub(r"\s+", " ", k).strip()
                                 self.expand_stack.pop()
                         else:
@@ -1606,7 +1683,7 @@ class Wtp:
                         # calls to #invoke within a template argument (the
                         # parent frame would be different).
                         self.expand_stack.append("ARGVAL-{}".format(k))
-                        arg = expand_recurse(arg, parent, True)
+                        arg = expand_recurse(arg, parent, True, call_argmap)
                         self.expand_stack.pop()
                         ht[k] = arg
 
@@ -1653,9 +1730,12 @@ class Wtp:
                             encoded_body = self._encode_template_body(
                                 template_page.body
                             )
-                            # Expand template arguments recursively.
-                            # The arguments are already expanded.
-                            encoded_body = expand_args(encoded_body, ht)
+                            # Substitute the template arguments, already
+                            # expanded.  Only outside calls: they are
+                            # substituted when expanded, so never in the
+                            # branches that conditional parser functions do
+                            # not take.
+                            encoded_body = expand_args(encoded_body, ht, True)
                             # Expand the body using the calling template/page
                             # as the parent frame for any parserfn calls
                             new_parent = (template_page.title, ht)
@@ -1675,6 +1755,7 @@ class Wtp:
                                         and self.project == "wiktionary"
                                     )
                                 ),
+                                ht,
                             )
                         else:
                             # template doesn't exist
@@ -1707,6 +1788,8 @@ class Wtp:
                         parts.append(self._unexpanded_link(args, nowiki))
                     else:
                         # Link to another page
+                        if argmap is not None:
+                            args = tuple(expand_args(x, argmap) for x in args)
                         self.expand_stack.append("[[link]]")
                         new_args = tuple(
                             expand_recurse(x, parent, expand_all) for x in args
@@ -1718,6 +1801,8 @@ class Wtp:
                         parts.append(self._unexpanded_extlink(args, nowiki))
                     else:
                         # Link to an external page
+                        if argmap is not None:
+                            args = tuple(expand_args(x, argmap) for x in args)
                         self.expand_stack.append("[extlink]")
                         new_args = tuple(
                             expand_recurse(x, parent, expand_all) for x in args
