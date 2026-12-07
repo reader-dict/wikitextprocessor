@@ -8,6 +8,9 @@ local mw_wikibase = {}
 
 function mw_wikibase.getEntity(id)
     local entity_data = mw_wikibase_getEntity_py(id)
+    if entity_data == nil then
+        return nil
+    end
     local entityModule = require("mw.wikibase.entity")
     return entityModule.create(entity_data)
 end
@@ -53,7 +56,9 @@ function mw_wikibase.getDescriptionWithLang(id)
 end
 
 function mw_wikibase.isValidEntityId(id)
-   return true
+   return type(id) == "string" and (
+      string.match(id, "^[QPLM][1-9]%d*$") ~= nil or
+      string.match(id, "^L[1-9]%d*%-[FS][1-9]%d*$") ~= nil)
 end
 
 function mw_wikibase.entityExists(id)

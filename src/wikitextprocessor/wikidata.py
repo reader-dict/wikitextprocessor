@@ -3,7 +3,7 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, TypeGuard
 
 if TYPE_CHECKING:
     from .core import Wtp
@@ -27,7 +27,25 @@ def init_wikidata_session(wtp: "Wtp"):
     wtp.wikidata_session.headers.update({"user-agent": get_user_agent()})
 
 
-def query_wikidata(wtp: "Wtp", query: str) -> dict[str, dict[str, str]]:
+# Wikibase entity IDs: items, properties, lexemes (and their forms and senses)
+# and media info
+RE_ENTITY_ID = re.compile(r"[QPLM][1-9]\d*|L[1-9]\d*-[FS][1-9]\d*")
+
+
+def is_valid_entity_id(item_id: object) -> TypeGuard[str]:
+    """Like `mw.wikibase.isValidEntityId()`: the functions of Wikibase return
+    nothing for an invalid ID, Wikidata is not queried."""
+    return (
+        isinstance(item_id, str) and RE_ENTITY_ID.fullmatch(item_id) is not None
+    )
+
+
+def query_wikidata(
+    wtp: "Wtp", query: str
+) -> Optional[dict[str, dict[str, str]]]:
+    """Returns the first result of the query, an empty dict when there is
+    none, or None when the query failed: a failure is not cached, so that
+    the results do not depend on the pages processed before."""
     if wtp.wikidata_session is None:
         init_wikidata_session(wtp)
     r = wtp.wikidata_session.get(  # type:ignore
@@ -38,11 +56,9 @@ def query_wikidata(wtp: "Wtp", query: str) -> dict[str, dict[str, str]]:
         result = r.json()
         for binding in result.get("results", {}).get("bindings", []):
             return binding
-    else:
-        wtp.error(
-            "WIKIDATA QUERY failed", f"{query=} {r.text=}", "query_wikidata"
-        )
-    return {}
+        return {}
+    wtp.error("WIKIDATA QUERY failed", f"{query=} {r.text=}", "query_wikidata")
+    return None
 
 
 @dataclass
@@ -162,6 +178,8 @@ def format_statement_result(
 
 
 def statement_query(wtp: "Wtp", prop: str, item_id: str, lang_code: str) -> str:
+    if not is_valid_entity_id(item_id):
+        return ""
     cache_value = get_statement_cache(wtp, prop, item_id)
     if cache_value is not None:
         return format_statement_result(cache_value[0], cache_value[1], prop)
@@ -194,6 +212,8 @@ def statement_query(wtp: "Wtp", prop: str, item_id: str, lang_code: str) -> str:
         """
 
     result = query_wikidata(wtp, query)
+    if result is None:
+        return ""
     value = result.get("value", {}).get("value", "")
     datatype = result.get("value", {}).get("datatype")
     save_statement_cache(
@@ -254,6 +274,8 @@ def insert_item(wtp: "Wtp", item: WikiDataItem) -> None:
 
 
 def query_item(wtp: "Wtp", item_id: str, lang_code: str) -> WikiDataItem:
+    if not is_valid_entity_id(item_id):
+        return WikiDataItem(item_id=item_id)
     result = get_item_cache(wtp, item_id)
     if result is not None:
         return result
@@ -269,6 +291,8 @@ def query_item(wtp: "Wtp", item_id: str, lang_code: str) -> WikiDataItem:
         }}
         """,
     )
+    if query_result is None:
+        return WikiDataItem(item_id=item_id)
     label = query_result.get("itemLabel", {}).get("value", "")
     desc = query_result.get("itemDescription", {}).get("value", "")
     wikidata_item = WikiDataItem(item_id=item_id, label=label, description=desc)
@@ -360,6 +384,8 @@ def query_entity_id_for_title(
         }}
         """,
     )
+    if query_result is None:
+        return None
     item_id = query_result.get("item", {}).get("value")
     if item_id is not None:
         item_id = item_id.rsplit("/", 1)[-1]
@@ -384,7 +410,7 @@ def get_entity_data(
 
     if item_id is None:
         item_id = query_entity_id_for_title(wtp, wtp.title or "", "")
-    if item_id is None:
+    if not is_valid_entity_id(item_id):
         return None
 
     for (entity_data_str,) in wtp.db_conn.execute(
