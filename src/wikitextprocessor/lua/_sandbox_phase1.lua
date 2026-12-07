@@ -484,6 +484,15 @@ end
 
 local function _clear_loadData_cache()
     loaddata_cache = {}
+    -- The wiki modules retained across calls may have memoized values about
+    -- the previous page (like `foo or get_foo()` in Wiktionary modules):
+    -- they are only kept within a page
+    local prefix = module_namespace_name .. ":"
+    for k, _ in pairs(_orig_package.loaded) do
+        if type(k) == "string" and k:sub(1, #prefix) == prefix then
+            _orig_package.loaded[k] = nil
+        end
+    end
 end
 
 -- Switch to the sandbox environment
