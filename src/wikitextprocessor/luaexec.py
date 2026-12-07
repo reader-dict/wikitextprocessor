@@ -84,9 +84,53 @@ def lua_loader(ctx: "Wtp", modname: str) -> Optional[str]:
             if file_path.is_file():
                 with file_path.open("r", encoding="utf-8") as f:
                     data = f.read()
+                if patch := BUILTIN_LUA_PATCHES.get(path):
+                    data = patch(data)
                 break
 
     return data
+
+
+# Number of decoded strings kept by ustring.lua: renders were as fast with
+# 500 to 50,000 entries, and slower with 100.
+USTRING_DECODE_CACHE_SIZE = 2000
+
+USTRING_DECODE_CACHE = f"""
+-- Added by wikitextprocessor: strings are often decoded again, by several
+-- calls on the same string, or by a gsub() that did not change it.  The
+-- decoded tables are never modified.
+local explode_cache, explode_cache_size = {{}}, 0
+local function utf8_explode( s )
+	local ret = explode_cache[s]
+	if ret == nil then
+		ret = utf8_explode_raw( s ) or false
+		if explode_cache_size >= {USTRING_DECODE_CACHE_SIZE} then
+			explode_cache, explode_cache_size = {{}}, 0
+		end
+		explode_cache[s] = ret
+		explode_cache_size = explode_cache_size + 1
+	end
+	return ret or nil
+end
+
+"""
+
+
+def patch_ustring(data: str) -> str:
+    """Caches the strings decoded by utf8_explode() in Scribunto's pure-Lua
+    mw.ustring: len(), sub(), find(), match(), gsub()... decode the whole
+    string into a table of code points on every call."""
+    definition = "local function utf8_explode( s )\n"
+    # The next function after utf8_explode()
+    next_function = "-- A private helper that finds the character offset"
+    if data.count(definition) != 1 or data.count(next_function) != 1:
+        raise RuntimeError("ustring.lua changed: update patch_ustring()")
+    data = data.replace(definition, "local function utf8_explode_raw( s )\n")
+    return data.replace(next_function, USTRING_DECODE_CACHE + next_function)
+
+
+# Changes to Scribunto's Lua libraries, made when they are loaded
+BUILTIN_LUA_PATCHES = {"ustring/ustring.lua": patch_ustring}
 
 
 # the last pattern is for HTML named entity hex numbers
