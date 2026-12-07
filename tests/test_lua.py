@@ -360,6 +360,75 @@ return export""",
         self.assertEqual(self.wtp.expand("{{#invoke:test|test}}"), "")
         mock_query.assert_called_once()  # use db cache
 
+    @patch("wikitextprocessor.wikidata.query_wikidata")
+    def test_wikibase_invalid_entity_id(self, mock_query) -> None:
+        # https://en.wiktionary.org/wiki/Module:nickname calls
+        # mw.wikibase.getDescription() with a name: Wikidata is not queried,
+        # and there is no error
+        self.wtp.add_page(
+            "Module:test",
+            828,
+            """
+local export = {}
+function export.test(frame)
+  local id = frame.args[1]
+  return tostring(mw.wikibase.isValidEntityId(id)) .. "|" ..
+    mw.wikibase.getLabel(id) .. "|" .. mw.wikibase.getDescription(id) ..
+    "|" .. tostring(mw.wikibase.getEntity(id))
+end
+return export""",
+            model="Scribunto",
+        )
+        self.wtp.start_page("test")
+        self.assertEqual(
+            self.wtp.expand("{{#invoke:test|test|Calvin Coolidge}}"),
+            "false|||nil",
+        )
+        mock_query.assert_not_called()
+        self.assertEqual(self.wtp.errors, [])
+
+    @patch("wikitextprocessor.wikidata.query_wikidata", return_value=None)
+    def test_wikibase_failed_query_not_cached(self, mock_query) -> None:
+        # The same calls give the same result on every page
+        self.wtp.add_page(
+            "Module:test",
+            828,
+            """
+local export = {}
+function export.test(frame)
+  return mw.wikibase.getLabel("Q42")
+end
+return export""",
+            model="Scribunto",
+        )
+        for title in ("a", "b"):
+            with self.subTest(title=title):
+                self.wtp.start_page(title)
+                self.assertEqual(self.wtp.expand("{{#invoke:test|test}}"), "")
+        self.assertEqual(mock_query.call_count, 2)
+
+    def test_wikibase_isValidEntityId(self) -> None:
+        self.wtp.add_page(
+            "Module:test",
+            828,
+            """
+local export = {}
+function export.test(frame)
+  local r = {}
+  for _, id in ipairs({"Q42", "P31", "L7", "L7-F1", "L7-S2", "M5", "Q0",
+                       "q42", "Q42 ", "Douglas Adams", ""}) do
+    r[#r + 1] = mw.wikibase.isValidEntityId(id) and "1" or "0"
+  end
+  return table.concat(r)
+end
+return export""",
+            model="Scribunto",
+        )
+        self.wtp.start_page("test")
+        self.assertEqual(
+            self.wtp.expand("{{#invoke:test|test}}"), "11111100000"
+        )
+
     def test_ext_data_get(self) -> None:
         # mw.ext.data.get is unimplemented; we do not want to pull data from
         # commons. Usually mw.ext.data.get loads data from static .tab files
