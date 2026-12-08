@@ -299,6 +299,7 @@ def mw_language_format_date_python(
 def call_set_functions(
     ctx: "Wtp", set_functions: Callable[["_LuaTable"], None]
 ) -> None:
+    from .ustring_regex import lua_functions as ustring_functions
     from .wikidata import mw_wikibase_getEntity, mw_wikibase_getSitelink
 
     assert ctx.lua is not None
@@ -341,6 +342,7 @@ def call_set_functions(
                 "mw_wikibase_getSitelink_py": partial(
                     mw_wikibase_getSitelink, ctx
                 ),
+                **ustring_functions(ctx.lua),
             }
         )
     )

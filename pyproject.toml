@@ -41,6 +41,7 @@ dependencies = [
     "lxml",
     "mediawiki_langcodes",
     "psutil",
+    "regex",
     "requests",
 ]
 
@@ -52,6 +53,7 @@ dev = [
     "types-dateparser",
     "types-lxml",
     "types-psutil",
+    "types-regex",
     "types-requests",
 ]
 

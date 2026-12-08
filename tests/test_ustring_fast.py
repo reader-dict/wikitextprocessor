@@ -1,8 +1,10 @@
 from unittest import TestCase
+from unittest.mock import patch
 
 # Compares the fast paths of mw.ustring (mw_ustring.lua) with Scribunto's
 # original functions, still available as require("ustring:ustring"), on
-# random strings, patterns, indexes and replacements.
+# random strings, patterns, indexes and replacements.  The functions that run
+# in Python are tested in test_ustring_regex.py.
 FUZZ_MODULE = r"""
 local export = {}
 
@@ -133,8 +135,15 @@ class TestUstringFast(TestCase):
         self.wtp = Wtp()
         self.wtp.add_page("Module:fuzz", 828, FUZZ_MODULE, model="Scribunto")
         self.wtp.start_page("test")
+        # Without the functions that run in Python (ustring_regex.py), which
+        # follow PHP when it differs from the original functions
+        self.no_python = patch(
+            "wikitextprocessor.ustring_regex.lua_functions", return_value={}
+        )
+        self.no_python.start()
 
     def tearDown(self):
+        self.no_python.stop()
         self.wtp.close_db_conn()
 
     def fuzz(self, text: str, seed: int) -> None:
