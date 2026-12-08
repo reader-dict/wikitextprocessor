@@ -20,9 +20,19 @@
 -- * mw.text.trim() with its default charset: only ASCII whitespace around an
 --   anchored (.-), so the bytes in between are kept as they are.
 --
--- Anything else, including an error from the string library, falls back to
--- the original functions.  The original library, still available with
--- require("ustring:ustring"), is not modified.
+-- Otherwise, find(), match(), gmatch() and gsub() run with Python's regex
+-- module (ustring_regex.py), like Scribunto on a wiki runs them with PHP's
+-- PCRE functions: the pure-Lua pattern matcher is slow on long strings.
+--
+-- The results of gsub() on short strings with a string replacement are kept:
+-- modules often run the same calls again, on every page, and a call to Python
+-- costs more than the lookup.  For example, [ZH] Module:Cmn-pron runs a gsub()
+-- with a non-ASCII pattern on each of the 520 entries of its data table,
+-- several times per {{zh-pron}}.
+--
+-- Anything else, including an error from the string library or from Python,
+-- falls back to the original functions.  The original library, still
+-- available with require("ustring:ustring"), is not modified.
 
 local S = string
 local floor = math.floor
@@ -136,6 +146,60 @@ local function is_simple_init(s, init)
         or (is_int_or_nil(init) and init >= 1 and init <= S.len(s) + 1)
 end
 
+-- Whether find(), match(), gmatch() and gsub() can be called in Python.
+-- The Python functions are set after this module is loaded.
+local function python_args(s, pattern)
+    return type(s) == "string" and type(pattern) == "string"
+        and S.len(s) <= ustring.maxStringLength
+        and S.len(pattern) <= ustring.maxPatternLength
+end
+
+-- A Python function failed: raise the error when PCRE would have, otherwise
+-- the original function is called
+local function python_failed(err)
+    local msg = tostring(err)
+    if S.find(msg, "PCRE backtrack limit reached", 1, true) then
+        error(msg, 3)
+    end
+end
+
+-- The result of gsub() with a function or table replacement, from the
+-- matches found in Python (ustring_gsub_matches() in ustring_regex.py)
+local function gsub_values(t, repl, is_function)
+    local k = t[1]
+    local last = #t
+    local out = {}
+    local count = 0
+    local i = 2
+    while i < last do
+        local whole = t[i + 1]
+        out[#out + 1] = t[i]
+        local v
+        if is_function then
+            if k == 0 then
+                v = repl(whole)
+            else
+                v = repl(unpack(t, i + 2, i + 1 + k))
+            end
+        else
+            v = repl[k == 0 and whole or t[i + 2]]
+        end
+        if v == nil then
+            v = whole
+        else
+            local tv = type(v)
+            if tv ~= "string" and tv ~= "number" then
+                error("invalid replacement value (a " .. tv .. ")", 3)
+            end
+        end
+        out[#out + 1] = v
+        count = count + 1
+        i = i + 2 + k
+    end
+    out[#out + 1] = t[last]
+    return table.concat(out), count
+end
+
 function ustring.len(s)
     if is_ascii(s) then
         return S.len(s)
@@ -182,6 +246,15 @@ function ustring.find(s, pattern, init, plain)
             return unpack(ret, 2, ret.n)
         end
     end
+    local py = mw_ustring_find_python
+    if py and python_args(s, pattern) and is_int_or_nil(init)
+        and (plain == nil or type(plain) == "boolean") then
+        local ret = pack(pcall(py, s, pattern, init, plain))
+        if ret[1] then
+            return unpack(ret, 2, ret.n)
+        end
+        python_failed(ret[2])
+    end
     return slow.find(s, pattern, init, plain)
 end
 
@@ -192,7 +265,36 @@ function ustring.match(s, pattern, init)
             return unpack(ret, 2, ret.n)
         end
     end
+    local py = mw_ustring_match_python
+    if py and python_args(s, pattern) and is_int_or_nil(init) then
+        local ret = pack(pcall(py, s, pattern, init))
+        if ret[1] then
+            return unpack(ret, 2, ret.n)
+        end
+        python_failed(ret[2])
+    end
     return slow.match(s, pattern, init)
+end
+
+function ustring.gmatch(s, pattern)
+    local py = mw_ustring_gmatch_python
+    if py and python_args(s, pattern) then
+        local ok, t = pcall(py, s, pattern)
+        if ok then
+            local k = t[1]
+            local i, last = 2, #t
+            return function()
+                if i > last then
+                    return nil
+                end
+                local j = i
+                i = i + k
+                return unpack(t, j, i - 1)
+            end
+        end
+        python_failed(t)
+    end
+    return slow.gmatch(s, pattern)
 end
 
 -- string.gsub() keeps the match when a function or table replacement gives
@@ -219,6 +321,31 @@ local function checked_repl(repl)
     return repl
 end
 
+-- Results of gsub() with a string replacement, by pattern, replacement and
+-- string: nested tables, so that no key needs to be built.  Emptied when full.
+-- Errors are not kept.
+local GSUB_CACHE_SIZE = 2000
+local GSUB_MAX_LENGTH = 256
+local gsub_cache, gsub_cache_size = {}, 0
+
+local function gsub_cache_put(s, pattern, repl, ret, count)
+    if gsub_cache_size >= GSUB_CACHE_SIZE then
+        gsub_cache, gsub_cache_size = {}, 0
+    end
+    local by_repl = gsub_cache[pattern]
+    if not by_repl then
+        by_repl = {}
+        gsub_cache[pattern] = by_repl
+    end
+    local by_s = by_repl[repl]
+    if not by_s then
+        by_s = {}
+        by_repl[repl] = by_s
+    end
+    by_s[s] = { ret, count }
+    gsub_cache_size = gsub_cache_size + 1
+end
+
 function ustring.gsub(s, pattern, repl, n)
     if is_int_or_nil(n) then
         if (is_ascii(s) and is_ascii_pattern(pattern) and not matches_empty(pattern))
@@ -228,6 +355,41 @@ function ustring.gsub(s, pattern, repl, n)
                 pcall(S.gsub, s, pattern, checked_repl(repl), n)
             if ok then
                 return ret, count
+            end
+        end
+    end
+    if is_int_or_nil(n) and python_args(s, pattern) then
+        local tr = type(repl)
+        if tr == "string" or tr == "number" then
+            repl = tostring(repl)
+            local cached = n == nil and S.len(s) <= GSUB_MAX_LENGTH
+            if cached then
+                local by_repl = gsub_cache[pattern]
+                local by_s = by_repl and by_repl[repl]
+                local r = by_s and by_s[s]
+                if r then
+                    return r[1], r[2]
+                end
+            end
+            local py = mw_ustring_gsub_python
+            if py then
+                local ok, ret, count = pcall(py, s, pattern, repl, n)
+                if ok then
+                    if cached then
+                        gsub_cache_put(s, pattern, repl, ret, count)
+                    end
+                    return ret, count
+                end
+                python_failed(ret)
+            end
+        elseif tr == "function" or tr == "table" then
+            local py = mw_ustring_gsub_matches_python
+            if py then
+                local ok, t = pcall(py, s, pattern, n)
+                if ok then
+                    return gsub_values(t, repl, tr == "function")
+                end
+                python_failed(t)
             end
         end
     end
