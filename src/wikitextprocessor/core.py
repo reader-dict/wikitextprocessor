@@ -241,6 +241,25 @@ TEMPLATES = (
 
 TEMPLATES_RE = re.compile(TEMPLATES)
 
+# Used for every template, argument and parser function call when expanding
+WHITESPACES_RE = re.compile(r"\s+")
+NOINCLUDE_SELF_CLOSING_RE = re.compile(r"<noinclude\s*/>")
+NAMED_TEMPLATE_ARG_RE = re.compile(
+    r"""(?s)^\s*([^][&<>="]+?)\s*=\s*(.*?)\s*$"""
+)
+PARSERFN_NAME_SEPARATORS_RE = re.compile(r"[\s_]+")
+
+
+@lru_cache(maxsize=65536)
+def _canonicalize_parserfn_name(name: str) -> str:
+    """See ``Wtp._canonicalize_parserfn_name()``: it only depends on the
+    name, and is called for every template and parser function call."""
+    name = PARSERFN_NAME_SEPARATORS_RE.sub(" ", name)
+    if name not in PARSER_FUNCTIONS:
+        name = name.lower()  # Parser function names are case-insensitive
+    return name
+
+
 ALL_BRACKETS_RE = re.compile(
     r"("
     + r"|".join((LINKS, EXTERNAL_LINKS, TEMPLATE_ARGUMENTS, TEMPLATES))
@@ -258,6 +277,7 @@ class Wtp:
         "db_path",  # Database path
         "db_conn",  # Database connection
         "cookies",  # Mapping from magic cookie -> expansion data
+        "cookie_has_no_args",
         "debugs",  # List of debug messages (cleared for each new page)
         "errors",  # List of error messages (cleared for each new page)
         "fullpage",  # The unprocessed text of the current page (or None)
@@ -326,6 +346,8 @@ class Wtp:
         else:
             self.db_path = db_path
         self.cookies: list[CookieData] = []
+        # Cookie index → whether ``expand_args()`` leaves the cookie as is
+        self.cookie_has_no_args: dict[int, bool] = {}
         self.errors: list[ErrorMessageData] = []
         self.warnings: list[ErrorMessageData] = []
         self.debugs: list[ErrorMessageData] = []
@@ -719,10 +741,7 @@ class Wtp:
     def _canonicalize_parserfn_name(self, name: str) -> str:
         """Canonicalizes a parser function name by replacing underscores by
         spaces and sequences of whitespace by a single whitespace."""
-        name = re.sub(r"[\s_]+", " ", name)
-        if name not in PARSER_FUNCTIONS:
-            name = name.lower()  # Parser function names are case-insensitive
-        return name
+        return _canonicalize_parserfn_name(name)
 
     def _save_value(
         self, kind: str, args: Sequence[str], nowiki: bool
@@ -759,6 +778,32 @@ class Wtp:
         ch = chr(MAGIC_FIRST + idx)
         self.rev_ht[v] = ch
         return ch
+
+    def _cookie_has_no_args(self, idx: int) -> bool:
+        """Returns whether substituting template arguments in the cookie of
+        index ``idx`` (``expand_args()``, not shallow) gives the same cookie,
+        whatever the arguments: a template or parser function call without
+        argument references, links (made text) or arguments ending with a
+        newline (removed) in it.  Cookies are never changed once saved, so
+        the result is kept until they are cleared."""
+        if (known := self.cookie_has_no_args.get(idx)) is not None:
+            return known
+        kind, args, nowiki = self.cookies[idx]
+        if nowiki or kind == "N":
+            ret = True
+        elif kind == "T":
+            ret = all(
+                not arg.endswith("\n")
+                and all(
+                    self._cookie_has_no_args(ord(m.group(0)) - MAGIC_FIRST)
+                    for m in MAGIC_RE_PATTERN.finditer(arg)
+                )
+                for arg in args
+            )
+        else:
+            ret = False
+        self.cookie_has_no_args[idx] = ret
+        return ret
 
     def _encode_template_body(self, body: str) -> str:
         """Preprocesses and encodes the body of a template.
@@ -1183,6 +1228,7 @@ class Wtp:
         # They are cleared once too many, to leave room for the next pages.
         if len(self.cookies) > COOKIES_RESET_THRESHOLD:
             self.cookies = []
+            self.cookie_has_no_args.clear()
             self.rev_ht = {}
             self.encoded_template_bodies.clear()
         self.expand_stack = [title]
@@ -1323,6 +1369,198 @@ class Wtp:
             #       .format(invoke_args, parent, ret))
             return ret
 
+        # Helpers of expand_recurse(), not defined again on each of its calls
+        def expand_args(
+            coded: str,
+            parent: Optional[ParentData],
+            argmap: TemplateArgs,
+            shallow: bool = False,
+        ) -> str:
+            """Substitutes the template arguments in ``coded``.  If
+            ``shallow``, not in the template, parser function and link
+            calls of ``coded``: expand_recurse() does it when expanding
+            them, with ``argmap``."""
+            # Nothing to substitute: the loop below would return ``coded``
+            if not MAGIC_RE_PATTERN.search(coded):
+                return coded
+            assert isinstance(argmap, dict)
+            parts: list[str] = []
+            pos = 0
+            for m in MAGIC_RE_PATTERN.finditer(coded):
+                new_pos = m.start()
+                if new_pos > pos:
+                    parts.append(coded[pos:new_pos])
+                pos = m.end()
+                ch = m.group(0)
+                idx = ord(ch) - MAGIC_FIRST
+                kind, args, nowiki = self.cookies[idx]
+                # print(f"{kind=}, {args=}, {argmap=}")
+                assert isinstance(args, tuple)
+                if nowiki:
+                    # If this template/link/arg has <nowiki />, then just
+                    # keep it as-is (it won't be expanded)
+                    parts.append(ch)
+                    continue
+                if shallow and kind in ("T", "L", "E"):
+                    parts.append(ch)
+                    continue
+                if kind == "T" and self._cookie_has_no_args(idx):
+                    # The same cookie would be saved again
+                    parts.append(ch)
+                    continue
+                if kind == "T":
+                    # Template transclusion or parser function call.
+                    # Expand its arguments.
+                    new_args = tuple(
+                        expand_args(x, parent, argmap).removesuffix("\n")
+                        for x in args
+                    )
+                    parts.append(self._save_value(kind, new_args, nowiki))
+                    continue
+                if kind == "A":
+                    # Template argument reference
+                    if len(args) > 2 and any(
+                        len(arg.strip()) > 0 for arg in args[2:]
+                    ):
+                        self.debug(
+                            "too many args ({}) in argument "
+                            "reference: {!r}".format(len(args), args),
+                            sortid="core/1021",
+                        )
+                    self.expand_stack.append("ARG-NAME")
+                    k: Union[int, str]
+                    if MAGIC_RE_PATTERN.search(args[0]):
+                        k = expand_recurse(
+                            expand_args(args[0], parent, argmap), parent, True
+                        ).strip()
+                    else:
+                        # Nothing to expand in the argument name
+                        k = args[0].strip()
+                    self.expand_stack.pop()
+                    if k.isdecimal() and int(k) > 0:
+                        k = int(k)
+                    else:
+                        k = WHITESPACES_RE.sub(" ", k).strip()
+                    v = argmap.get(k, None)
+                    if v is not None:
+                        parts.append(v.removesuffix("\n"))
+                        continue
+                    if len(args) >= 2:
+                        self.expand_stack.append("ARG-DEFVAL")
+                        ret = expand_args(args[1], parent, argmap, shallow)
+                        self.expand_stack.pop()
+                        parts.append(ret)
+                        continue
+                    # The argument is not defined (or name is empty)
+                    arg = self._unexpanded_arg([str(k)], nowiki)
+                    parts.append(arg)
+                    continue
+                if kind == "L":
+                    # Link to another page
+                    new_args = tuple(
+                        expand_args(x, parent, argmap) for x in args
+                    )
+                    parts.append(self._unexpanded_link(new_args, nowiki))
+                    continue
+                if kind == "E":
+                    # Link to another page
+                    new_args = tuple(
+                        expand_args(x, parent, argmap) for x in args
+                    )
+                    parts.append(self._unexpanded_extlink(new_args, nowiki))
+                    continue
+                if kind == "N":
+                    parts.append(ch)
+                    continue
+                self.error(
+                    "expand_arg: unsupported cookie kind {!r} in {}".format(
+                        kind, m.group(0)
+                    ),
+                    sortid="core/1062",
+                )
+                parts.append(m.group(0))
+            parts.append(coded[pos:])
+            # print(f"{parts=}")
+
+            return "".join(parts)
+
+        # Quoted annotations: not evaluated each time these nested
+        # functions are defined, on each call of expand_recurse()
+        def subst_call_args(
+            args: "tuple[str, ...]",
+            parent: Optional[ParentData],
+            argmap: TemplateArgs,
+        ) -> "tuple[tuple[str, ...], Optional[TemplateArgs]]":
+            """Substitutes the template arguments in the arguments of a
+            template or parser function call.  For templates and
+            conditional parser functions, only outside the calls in
+            their arguments: expand_recurse() substitutes them when it
+            expands them, with the returned argmap, so never in the
+            branches that are not taken.  Other parser functions, like
+            #invoke, may read their arguments without expanding them."""
+            name = expand_args(args[0], parent, argmap, True).removesuffix("\n")
+            if not MAGIC_RE_PATTERN.search(name):
+                tname = name.strip()
+                ofs = tname.find(":")
+                fn_name = self._canonicalize_parserfn_name(
+                    tname[:ofs] if ofs > 0 else tname
+                )
+                fn_name = self.parser_function_aliases.get(fn_name, fn_name)
+                if ofs > 0 and fn_name in LAZY_PARSER_FUNCTIONS:
+                    lazy = True
+                elif ofs > 0:
+                    lazy = not (
+                        fn_name in PARSER_FUNCTIONS
+                        or fn_name.startswith("#")
+                        or tname.lower().startswith(("subst:", "safesubst:"))
+                    )
+                else:
+                    lazy = not (
+                        fn_name.startswith("#")
+                        or (fn_name in PARSER_FUNCTIONS and len(args) == 1)
+                    )
+                if lazy:
+                    return (name,) + tuple(
+                        expand_args(x, parent, argmap, True).removesuffix("\n")
+                        for x in args[1:]
+                    ), argmap
+            return tuple(
+                expand_args(x, parent, argmap).removesuffix("\n") for x in args
+            ), None
+
+        def expand_parserfn(
+            fn_name: str,
+            args: "Sequence[str]",
+            parent: Optional[ParentData],
+            argmap: "Optional[TemplateArgs]" = None,
+        ) -> str:
+            if not expand_parserfns:
+                if not args:
+                    return "{{" + fn_name + "}}"
+                return "{{" + fn_name + ":" + "|".join(args) + "}}"
+            stack_name = fn_name
+            if fn_name in self.parser_function_aliases:
+                fn_name = self.parser_function_aliases[fn_name]
+            if fn_name == "#invoke" and not expand_invoke:
+                return "{{#invoke:" + "|".join(args) + "}}"
+            # Call parser function
+            self.expand_stack.append(stack_name)
+
+            def expander(arg: str) -> str:
+                return expand_recurse(arg, parent, True, argmap)
+
+            if fn_name == "#invoke":
+                ret = invoke_fn(args, expander, parent)
+                # print(f"invoke: {ret=!r}")
+            else:
+                ret = call_parser_function(self, fn_name, args, expander)
+            self.expand_stack.pop()  # fn_name
+            # XXX if lua code calls frame:preprocess(), then we should
+            # apparently encode and expand the return value, similarly to
+            # template bodies (without argument expansion)
+            # XXX current implementation of preprocess() does not match!!!
+            return str(ret)
+
         def expand_recurse(
             coded: str,
             parent: Optional[ParentData],
@@ -1334,183 +1572,12 @@ class Wtp:
             arguments of the template whose body is expanded, not yet
             substituted in the template and parser function calls of
             ``coded``."""
-            assert isinstance(coded, str)
+            # Nothing to expand: the main loop below would return ``coded``
+            if not MAGIC_RE_PATTERN.search(coded):
+                return coded
             assert parent is None or isinstance(parent, tuple)
             # print("parent = {!r}".format(parent))
             # print("expand_recurse coded={!r}".format(coded))
-
-            def expand_args(
-                coded: str, argmap: TemplateArgs, shallow: bool = False
-            ) -> str:
-                """Substitutes the template arguments in ``coded``.  If
-                ``shallow``, not in the template, parser function and link
-                calls of ``coded``: expand_recurse() does it when expanding
-                them, with ``argmap``."""
-                assert isinstance(coded, str)
-                assert isinstance(argmap, dict)
-                parts: list[str] = []
-                pos = 0
-                for m in MAGIC_RE_PATTERN.finditer(coded):
-                    new_pos = m.start()
-                    if new_pos > pos:
-                        parts.append(coded[pos:new_pos])
-                    pos = m.end()
-                    ch = m.group(0)
-                    idx = ord(ch) - MAGIC_FIRST
-                    kind, args, nowiki = self.cookies[idx]
-                    # print(f"{kind=}, {args=}, {argmap=}")
-                    assert isinstance(args, tuple)
-                    if nowiki:
-                        # If this template/link/arg has <nowiki />, then just
-                        # keep it as-is (it won't be expanded)
-                        parts.append(ch)
-                        continue
-                    if shallow and kind in ("T", "L", "E"):
-                        parts.append(ch)
-                        continue
-                    if kind == "T":
-                        # Template transclusion or parser function call.
-                        # Expand its arguments.
-                        new_args = tuple(
-                            expand_args(x, argmap).removesuffix("\n")
-                            for x in args
-                        )
-                        parts.append(self._save_value(kind, new_args, nowiki))
-                        continue
-                    if kind == "A":
-                        # Template argument reference
-                        if len(args) > 2 and any(
-                            len(arg.strip()) > 0 for arg in args[2:]
-                        ):
-                            self.debug(
-                                "too many args ({}) in argument "
-                                "reference: {!r}".format(len(args), args),
-                                sortid="core/1021",
-                            )
-                        self.expand_stack.append("ARG-NAME")
-                        k: Union[int, str]
-                        k = expand_recurse(
-                            expand_args(args[0], argmap), parent, True
-                        ).strip()
-                        self.expand_stack.pop()
-                        if k.isdecimal() and int(k) > 0:
-                            k = int(k)
-                        else:
-                            k = re.sub(r"\s+", " ", k).strip()
-                        v = argmap.get(k, None)
-                        if v is not None:
-                            parts.append(v.removesuffix("\n"))
-                            continue
-                        if len(args) >= 2:
-                            self.expand_stack.append("ARG-DEFVAL")
-                            ret = expand_args(args[1], argmap, shallow)
-                            self.expand_stack.pop()
-                            parts.append(ret)
-                            continue
-                        # The argument is not defined (or name is empty)
-                        arg = self._unexpanded_arg([str(k)], nowiki)
-                        parts.append(arg)
-                        continue
-                    if kind == "L":
-                        # Link to another page
-                        new_args = tuple(expand_args(x, argmap) for x in args)
-                        parts.append(self._unexpanded_link(new_args, nowiki))
-                        continue
-                    if kind == "E":
-                        # Link to another page
-                        new_args = tuple(expand_args(x, argmap) for x in args)
-                        parts.append(self._unexpanded_extlink(new_args, nowiki))
-                        continue
-                    if kind == "N":
-                        parts.append(ch)
-                        continue
-                    self.error(
-                        "expand_arg: unsupported cookie kind {!r} in {}".format(
-                            kind, m.group(0)
-                        ),
-                        sortid="core/1062",
-                    )
-                    parts.append(m.group(0))
-                parts.append(coded[pos:])
-                # print(f"{parts=}")
-
-                return "".join(parts)
-
-            # Quoted annotations: not evaluated each time these nested
-            # functions are defined, on each call of expand_recurse()
-            def subst_call_args(
-                args: "tuple[str, ...]", argmap: TemplateArgs
-            ) -> "tuple[tuple[str, ...], Optional[TemplateArgs]]":
-                """Substitutes the template arguments in the arguments of a
-                template or parser function call.  For templates and
-                conditional parser functions, only outside the calls in
-                their arguments: expand_recurse() substitutes them when it
-                expands them, with the returned argmap, so never in the
-                branches that are not taken.  Other parser functions, like
-                #invoke, may read their arguments without expanding them."""
-                name = expand_args(args[0], argmap, True).removesuffix("\n")
-                if not MAGIC_RE_PATTERN.search(name):
-                    tname = name.strip()
-                    ofs = tname.find(":")
-                    fn_name = self._canonicalize_parserfn_name(
-                        tname[:ofs] if ofs > 0 else tname
-                    )
-                    fn_name = self.parser_function_aliases.get(fn_name, fn_name)
-                    if ofs > 0 and fn_name in LAZY_PARSER_FUNCTIONS:
-                        lazy = True
-                    elif ofs > 0:
-                        lazy = not (
-                            fn_name in PARSER_FUNCTIONS
-                            or fn_name.startswith("#")
-                            or tname.lower().startswith(
-                                ("subst:", "safesubst:")
-                            )
-                        )
-                    else:
-                        lazy = not (
-                            fn_name.startswith("#")
-                            or (fn_name in PARSER_FUNCTIONS and len(args) == 1)
-                        )
-                    if lazy:
-                        return (name,) + tuple(
-                            expand_args(x, argmap, True).removesuffix("\n")
-                            for x in args[1:]
-                        ), argmap
-                return tuple(
-                    expand_args(x, argmap).removesuffix("\n") for x in args
-                ), None
-
-            def expand_parserfn(
-                fn_name: str,
-                args: "Sequence[str]",
-                argmap: "Optional[TemplateArgs]" = None,
-            ) -> str:
-                if not expand_parserfns:
-                    if not args:
-                        return "{{" + fn_name + "}}"
-                    return "{{" + fn_name + ":" + "|".join(args) + "}}"
-                stack_name = fn_name
-                if fn_name in self.parser_function_aliases:
-                    fn_name = self.parser_function_aliases[fn_name]
-                if fn_name == "#invoke" and not expand_invoke:
-                    return "{{#invoke:" + "|".join(args) + "}}"
-                # Call parser function
-                self.expand_stack.append(stack_name)
-
-                def expander(arg: str) -> str:
-                    return expand_recurse(arg, parent, True, argmap)
-
-                if fn_name == "#invoke":
-                    ret = invoke_fn(args, expander, parent)
-                    # print(f"invoke: {ret=!r}")
-                else:
-                    ret = call_parser_function(self, fn_name, args, expander)
-                self.expand_stack.pop()  # fn_name
-                # XXX if lua code calls frame:preprocess(), then we should
-                # apparently encode and expand the return value, similarly to
-                # template bodies (without argument expansion)
-                # XXX current implementation of preprocess() does not match!!!
-                return str(ret)
 
             # Main code of expand_recurse()
             parts: list[str] = []
@@ -1534,7 +1601,9 @@ class Wtp:
                         continue
                     call_argmap = None
                     if argmap is not None:
-                        args, call_argmap = subst_call_args(args, argmap)
+                        args, call_argmap = subst_call_args(
+                            args, parent, argmap
+                        )
                     # Template transclusion or parser function call
                     # Limit recursion depth
                     if len(self.expand_stack) >= 100:
@@ -1559,7 +1628,7 @@ class Wtp:
 
                     # Remove <noinvoke/>
 
-                    tname = re.sub(r"<noinclude\s*/>", "", tname)
+                    tname = NOINCLUDE_SELF_CLOSING_RE.sub("", tname)
 
                     # Strip safesubst: and subst: prefixes
                     # XXX if safesubst -> invert expand mode and strip
@@ -1588,6 +1657,7 @@ class Wtp:
                             ret = expand_parserfn(
                                 fn_name,
                                 (tname[ofs + 1 :].lstrip(),) + args[1:],
+                                parent,
                                 call_argmap,
                             )
                             parts.append(ret)
@@ -1602,7 +1672,9 @@ class Wtp:
                     if (
                         fn_name in PARSER_FUNCTIONS and len(args) == 1
                     ) or fn_name.startswith("#"):
-                        ret = expand_parserfn(fn_name, args[1:], call_argmap)
+                        ret = expand_parserfn(
+                            fn_name, args[1:], parent, call_argmap
+                        )
                         parts.append(ret)
                         continue
 
@@ -1658,10 +1730,7 @@ class Wtp:
                     num = 1
                     for arg in map(str, args[1:]):
                         k: Union[str, int]
-                        m2 = re.match(
-                            r"""(?s)^\s*([^][&<>="]+?)\s*=\s*(.*?)\s*$""",
-                            arg,
-                        )
+                        m2 = NAMED_TEMPLATE_ARG_RE.match(arg)
                         if m2:
                             # Note: Whitespace is stripped by the regexp
                             # around named parameter names and values per
@@ -1673,7 +1742,7 @@ class Wtp:
                             else:
                                 self.expand_stack.append("ARGNAME")
                                 k = expand_recurse(k, parent, True, call_argmap)
-                                k = re.sub(r"\s+", " ", k).strip()
+                                k = WHITESPACES_RE.sub(" ", k).strip()
                                 self.expand_stack.pop()
                         else:
                             k = num
@@ -1735,7 +1804,9 @@ class Wtp:
                             # substituted when expanded, so never in the
                             # branches that conditional parser functions do
                             # not take.
-                            encoded_body = expand_args(encoded_body, ht, True)
+                            encoded_body = expand_args(
+                                encoded_body, parent, ht, True
+                            )
                             # Expand the body using the calling template/page
                             # as the parent frame for any parserfn calls
                             new_parent = (template_page.title, ht)
@@ -1779,7 +1850,7 @@ class Wtp:
                         parts.append(self._unexpanded_arg(args, nowiki))
                         continue
                     self.expand_stack.append("ARGVAL-NO-TEMPLATE")
-                    t = expand_args(ch, {})
+                    t = expand_args(ch, parent, {})
                     self.expand_stack.pop()
                     parts.append(t)
                     continue
@@ -1789,7 +1860,9 @@ class Wtp:
                     else:
                         # Link to another page
                         if argmap is not None:
-                            args = tuple(expand_args(x, argmap) for x in args)
+                            args = tuple(
+                                expand_args(x, parent, argmap) for x in args
+                            )
                         self.expand_stack.append("[[link]]")
                         new_args = tuple(
                             expand_recurse(x, parent, expand_all) for x in args
@@ -1802,7 +1875,9 @@ class Wtp:
                     else:
                         # Link to an external page
                         if argmap is not None:
-                            args = tuple(expand_args(x, argmap) for x in args)
+                            args = tuple(
+                                expand_args(x, parent, argmap) for x in args
+                            )
                         self.expand_stack.append("[extlink]")
                         new_args = tuple(
                             expand_recurse(x, parent, expand_all) for x in args
