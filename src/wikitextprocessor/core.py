@@ -212,6 +212,13 @@ EXTERNAL_LINKS = r"\[([^][{}<>\n]+)\](?!\])"
 
 EXTERNAL_LINKS_RE = re.compile(EXTERNAL_LINKS)
 
+# Characters MediaWiki removes from page titles, and the ones it reads as a
+# space (see TitleParser::splitTitleString())
+TITLE_BIDI_MARKS_RE = re.compile(r"[\u200e\u200f\u202a-\u202e]+")
+TITLE_SPACES_RE = re.compile(
+    r"[ _\xa0\u1680\u180e\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+"
+)
+
 # Encode template arguments: {{{arg}}}, {{{..{|..|}..}}}
 TEMPLATE_ARGUMENTS = (
     r"\{"
@@ -1972,9 +1979,11 @@ class Wtp:
         namespace_id: Optional[int] = None,
         no_redirect: bool = False,
     ) -> Optional[Page]:
-        # " " in Lua Module name is replaced by "_" in Wiktionary Lua code
-        # when call `require`
-        title = title.replace("_", " ")
+        # Normalize the title like MediaWiki does: "_" (used for " " in
+        # Lua module names given to `require`) and other spaces are one space,
+        # and the bidi marks that slip into copy-pasted titles are removed.
+        title = TITLE_BIDI_MARKS_RE.sub("", title)
+        title = TITLE_SPACES_RE.sub(" ", title).strip()
         if title.startswith("Main:"):
             title = title[5:]
         if len(title) == 0:

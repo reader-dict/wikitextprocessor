@@ -1582,6 +1582,12 @@ MORE
         ret = self.ctx.expand("{{template1}}")
         self.assertEqual(ret, "acf{{{1}}}gdb")
 
+    def test_template_name_normalized_like_mediawiki(self):
+        self.ctx.add_page("Template:a b", 10, "ok")
+        self.ctx.start_page("Tt")
+        ret = self.ctx.expand("{{a\xa0b}} {{a__b}} {{a b\u200e}}")
+        self.assertEqual(ret, "ok ok ok")
+
     def test_template22(self):
         self.ctx.add_page("Template:template1", 10, "a{{template2|{{{1}}}}}b")
         self.ctx.add_page("Template:template2", 10, "c{{template3|{{{1}}}}}d")
