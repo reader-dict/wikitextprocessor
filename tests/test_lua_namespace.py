@@ -80,3 +80,34 @@ class TestLuaNamespace(TestCase):
                     self.wtp.expand(f"{{{{#invoke:ns|title|{title}}}}}"),
                     expected,
                 )
+
+    def test_has_subpages(self):
+        from wikitextprocessor import Wtp
+
+        # The data of `bn` does not say which namespaces have subpages
+        for lang_code, expected in (
+            ("en", "false,true"),
+            ("bn", "false,false"),
+        ):
+            with self.subTest(lang_code=lang_code):
+                wtp = Wtp(lang_code=lang_code)
+                self.addCleanup(wtp.close_db_conn)
+                module_ns = wtp.NAMESPACE_DATA["Module"]["name"]
+                wtp.add_page(
+                    f"{module_ns}:subpages",
+                    828,
+                    """
+                    local export = {}
+                    function export.show()
+                      local ns = mw.site.namespaces
+                      return tostring(ns[0].hasSubpages) .. ","
+                        .. tostring(ns[1].hasSubpages)
+                    end
+                    return export
+                    """,
+                    model="Scribunto",
+                )
+                wtp.start_page("test")
+                self.assertEqual(
+                    wtp.expand("{{#invoke:subpages|show}}"), expected
+                )

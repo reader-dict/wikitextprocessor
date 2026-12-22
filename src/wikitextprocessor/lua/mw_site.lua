@@ -42,7 +42,8 @@ for ns_canonical_name in pairs(NAMESPACE_DATA) do
     isTalk=ns_data.istalk,
     aliases=ns_data.aliases,
     canonical=ns_canonical_name,
-    hasSubpages=ns_data.subpages,
+    -- Not in the data of most languages, and it cannot be nil in Scribunto
+    hasSubpages=ns_data.subpages or false,
   }
   mw_site_namespaces[ns_data.id] = ns
   mw_site_namespaces[ns_data.name] = ns
