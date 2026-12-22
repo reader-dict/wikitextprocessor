@@ -44,7 +44,9 @@ if TYPE_CHECKING:
 # List of search paths for Lua libraries
 BUILTIN_LUA_SEARCH_PATHS: list[tuple[str, list[str]]] = [
     # [path, ignore_modules]
-    (".", ["string", "debug"]),
+    # "_sandbox_phase1" is replaced by an empty page, see
+    # add_empty_sandbox_lua_module()
+    (".", ["string", "debug", "_sandbox_phase1"]),
     ("mediawiki-extensions-Scribunto/includes/Engines/LuaCommon/lualib", []),
 ]
 
@@ -58,37 +60,36 @@ ALWAYS_C_LOCALE_STRING = False
 
 def lua_loader(ctx: "Wtp", modname: str) -> Optional[str]:
     """This function is called from the Lua sandbox to load a Lua module.
-    This will load it from either the user-defined modules on special
-    pages or from a built-in module in the file system.  This returns None
-    if the module could not be loaded."""
+    This will load it from either a built-in module in the file system or
+    from the user-defined modules on special pages.  Like in Scribunto,
+    built-in modules come first: a wiki may have a page with the same name,
+    like "Module:mw" on the Bengali Wiktionary.  This returns None if the
+    module could not be loaded."""
     # print("LUA_LOADER IN PYTHON:", modname)
     assert isinstance(modname, str)
     modname = modname.strip()
-    data = ctx.get_page_body(modname, ctx.NAMESPACE_DATA["Module"]["id"])
-    if data is None:
-        # Try to load it from a file
-        path = modname
-        path = re.sub(r"[\0-\037]", "", path)  # Remove control chars, e.g. \n
-        path = path.replace(":", "/")
-        path = path.replace(" ", "_")
-        path = re.sub(r"//+", "/", path)  # Replace multiple slashes by one
-        path = re.sub(r"\.\.+", ".", path)  # Replace .. and longer by .
-        path = re.sub(r"^//+", "", path)  # Remove initial slashes
-        path += ".lua"
+    path = modname
+    path = re.sub(r"[\0-\037]", "", path)  # Remove control chars, e.g. \n
+    path = path.replace(":", "/")
+    path = path.replace(" ", "_")
+    path = re.sub(r"//+", "/", path)  # Replace multiple slashes by one
+    path = re.sub(r"\.\.+", ".", path)  # Replace .. and longer by .
+    path = re.sub(r"^//+", "", path)  # Remove initial slashes
+    path += ".lua"
 
-        for prefix, exceptions in BUILTIN_LUA_SEARCH_PATHS:
-            if modname in exceptions:
-                continue
+    for prefix, exceptions in BUILTIN_LUA_SEARCH_PATHS:
+        if modname in exceptions:
+            continue
 
-            file_path = LUA_DIR / prefix / path
-            if file_path.is_file():
-                with file_path.open("r", encoding="utf-8") as f:
-                    data = f.read()
-                if patch := BUILTIN_LUA_PATCHES.get(path):
-                    data = patch(data)
-                break
+        file_path = LUA_DIR / prefix / path
+        if file_path.is_file():
+            with file_path.open("r", encoding="utf-8") as f:
+                data = f.read()
+            if patch := BUILTIN_LUA_PATCHES.get(path):
+                data = patch(data)
+            return data
 
-    return data
+    return ctx.get_page_body(modname, ctx.NAMESPACE_DATA["Module"]["id"])
 
 
 # Number of decoded strings kept by ustring.lua: renders were as fast with
