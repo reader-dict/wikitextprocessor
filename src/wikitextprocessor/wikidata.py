@@ -27,6 +27,10 @@ def init_wikidata_session(wtp: "Wtp"):
     wtp.wikidata_session.headers.update({"user-agent": get_user_agent()})
 
 
+# Seconds to wait for the connection, then for each part of the response:
+# without it, a stalled connection blocks the page forever
+REQUEST_TIMEOUT = (10, 30)
+
 # Wikibase entity IDs: items, properties, lexemes (and their forms and senses)
 # and media info
 RE_ENTITY_ID = re.compile(r"[QPLM][1-9]\d*|L[1-9]\d*-[FS][1-9]\d*")
@@ -51,6 +55,7 @@ def query_wikidata(
     r = wtp.wikidata_session.get(  # type:ignore
         "https://query.wikidata.org/sparql",
         params={"query": query, "format": "json"},
+        timeout=REQUEST_TIMEOUT,
     )
     if r.ok:
         result = r.json()
@@ -420,7 +425,8 @@ def get_entity_data(
             return json.loads(entity_data_str)
 
     r = wtp.wikidata_session.get(  # type:ignore
-        f"https://www.wikidata.org/wiki/Special:EntityData/{item_id}.json"
+        f"https://www.wikidata.org/wiki/Special:EntityData/{item_id}.json",
+        timeout=REQUEST_TIMEOUT,
     )
     if r.ok:
         result = r.json()
